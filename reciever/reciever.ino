@@ -5,6 +5,24 @@
 #include <ESP8266HTTPClient.h>
 #include <WiFiClientSecureBearSSL.h>
 
+#include <math.h>
+
+//==================================================
+// Feature Flags
+//==================================================
+
+// true  = Send API only when temperature changes
+// false = Send API for every valid LoRa packet
+const bool SEND_ONLY_WHEN_TEMP_CHANGES = true;
+
+// true  = Add "%" to API name value: 25 becomes 25%
+// false = Send the received value without adding "%"
+const bool ADD_PERCENT_SYMBOL = true;
+
+// Minimum difference considered a value change.
+// Example: 25.00 and 26.00 will be treated as equal.
+const float TEMP_CHANGE_TOLERANCE = 1.00f;
+
 //==================================================
 // Wi-Fi Configuration
 //==================================================
@@ -19,7 +37,6 @@ const char* WIFI_PASSWORD = "welcome1";
 const char* API_BASE_URL =
     "https://beatmonitor.in/api/device/geo";
 
-// Change only this token when required
 const char* API_TOKEN =
     "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJpc3MiOiI2N2M2ZmVkMzhjZGU4MzgzYmU4YzM2YTgifQ.jgTbvX1aiIdXD5H3PwQsWdVKQx6gvQlWj_Jwm5es6oI";
 
@@ -40,8 +57,16 @@ const char* LOCATION   = "[0,0]";
 #define LORA_FREQ 433E6
 
 //==================================================
+// Runtime Variables
+//==================================================
 
 unsigned long wifiReconnectTimer = 0;
+
+// Last successfully sent temperature
+float lastSentTemperature = 0.0f;
+
+// Becomes true after the first successful API request
+bool hasLastSentTemperature = false;
 
 //==================================================
 // Wi-Fi Connection
@@ -58,6 +83,7 @@ void connectWiFi()
     {
         Serial.print(".");
         delay(500);
+        yield();
     }
 
     Serial.println();
@@ -114,7 +140,70 @@ bool initLoRa()
     }
 
     Serial.println("LoRa ready");
+
     return true;
+}
+
+//==================================================
+// Validate and Convert Temperature
+//==================================================
+
+bool parseTemperature(
+    String temperatureText,
+    float& temperatureValue
+)
+{
+    temperatureText.trim();
+
+    // Allow received values such as 25 or 25%
+    temperatureText.replace("%", "");
+    temperatureText.trim();
+
+    if (temperatureText.length() == 0)
+    {
+        return false;
+    }
+
+    char* endPointer = nullptr;
+
+    temperatureValue = strtof(
+        temperatureText.c_str(),
+        &endPointer
+    );
+
+    // No valid numeric value found
+    if (endPointer == temperatureText.c_str())
+    {
+        return false;
+    }
+
+    // Reject extra characters after the number
+    if (*endPointer != '\0')
+    {
+        return false;
+    }
+
+    return true;
+}
+
+//==================================================
+// Check Whether Temperature Changed
+//==================================================
+
+bool hasTemperatureChanged(float currentTemperature)
+{
+    // First valid reading must always be sent
+    if (!hasLastSentTemperature)
+    {
+        return true;
+    }
+
+    float difference = fabs(
+        currentTemperature -
+        lastSentTemperature
+    );
+
+    return difference >= TEMP_CHANGE_TOLERANCE;
 }
 
 //==================================================
@@ -141,6 +230,24 @@ void addFormField(
 }
 
 //==================================================
+// Format API Name Value
+//==================================================
+
+String formatTemperatureForAPI(String temperature)
+{
+    temperature.trim();
+    temperature.replace("%", "");
+    temperature.trim();
+
+    if (ADD_PERCENT_SYMBOL)
+    {
+        temperature += "%";
+    }
+
+    return temperature;
+}
+
+//==================================================
 // Send API Request
 //==================================================
 
@@ -152,25 +259,12 @@ bool sendAPI(String temperature)
         return false;
     }
 
-    temperature.trim();
+    temperature = formatTemperatureForAPI(temperature);
 
     if (temperature.length() == 0)
     {
         Serial.println("Temperature value is empty");
         return false;
-    }
-
-    /*
-      Send value in the following format:
-
-      name="55%"
-
-      The percentage symbol is added only when the received
-      value does not already contain it.
-    */
-    if (!temperature.endsWith("%"))
-    {
-        temperature += "%";
     }
 
     String apiUrl =
@@ -221,7 +315,7 @@ bool sendAPI(String temperature)
     Serial.println();
     Serial.println("Sending API request...");
 
-    Serial.print("Name value: ");
+    Serial.print("API name value: ");
     Serial.println(temperature);
 
     if (!http.begin(*client, apiUrl))
@@ -242,7 +336,9 @@ bool sendAPI(String temperature)
 
     int httpCode = http.POST(
         reinterpret_cast<uint8_t*>(
-            const_cast<char*>(requestBody.c_str())
+            const_cast<char*>(
+                requestBody.c_str()
+            )
         ),
         requestBody.length()
     );
@@ -259,10 +355,9 @@ bool sendAPI(String temperature)
         Serial.println("Server response:");
         Serial.println(response);
 
-        success = (
+        success =
             httpCode >= 200 &&
-            httpCode < 300
-        );
+            httpCode < 300;
     }
     else
     {
@@ -291,35 +386,58 @@ void processPacket(String packet)
     if (!packet.startsWith("TEMP:"))
     {
         Serial.println("Invalid packet");
-
-        Serial.println(
-            "Expected format: TEMP:55"
-        );
-
+        Serial.println("Expected format: TEMP:25");
         return;
     }
 
-    String temperature = packet.substring(5);
-    temperature.trim();
+    String temperatureText = packet.substring(5);
+    temperatureText.trim();
 
-    if (temperature.length() == 0)
+    float currentTemperature = 0.0f;
+
+    if (!parseTemperature(
+            temperatureText,
+            currentTemperature
+        ))
     {
-        Serial.println("Temperature value missing");
+        Serial.println("Invalid temperature value");
         return;
     }
 
-    Serial.print("Received temperature: ");
-    Serial.println(temperature);
+    Serial.print("Current temperature value: ");
+    Serial.println(currentTemperature, 2);
 
-    bool apiStatus = sendAPI(temperature);
+    // Skip API request when value has not changed
+    if (
+        SEND_ONLY_WHEN_TEMP_CHANGES &&
+        !hasTemperatureChanged(currentTemperature)
+    )
+    {
+        Serial.print("Value unchanged. Last sent value: ");
+        Serial.println(lastSentTemperature, 2);
+
+        Serial.println("API request skipped");
+        return;
+    }
+
+    bool apiStatus = sendAPI(temperatureText);
 
     if (apiStatus)
     {
+        // Update only after a successful API request.
+        // If the request fails, the same value will be retried.
+        lastSentTemperature = currentTemperature;
+        hasLastSentTemperature = true;
+
         Serial.println("API data sent successfully");
+
+        Serial.print("Saved last sent value: ");
+        Serial.println(lastSentTemperature, 2);
     }
     else
     {
         Serial.println("API data sending failed");
+        Serial.println("Value will be retried on next packet");
     }
 }
 
@@ -336,7 +454,7 @@ void receiveLoRa()
         return;
     }
 
-    String packet;
+    String packet = "";
 
     while (LoRa.available())
     {
@@ -377,6 +495,13 @@ void setup()
     Serial.println("ESP8266 LoRa Gateway");
     Serial.println("========================");
 
+    Serial.print("Send only when changed: ");
+    Serial.println(
+        SEND_ONLY_WHEN_TEMP_CHANGES
+            ? "Enabled"
+            : "Disabled"
+    );
+
     connectWiFi();
 
     if (!initLoRa())
@@ -388,6 +513,7 @@ void setup()
         while (true)
         {
             delay(1000);
+            yield();
         }
     }
 }
