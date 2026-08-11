@@ -6,6 +6,7 @@
 //==================================================
 // LoRa Pins
 //==================================================
+
 #define LORA_SCK   4
 #define LORA_MISO  5
 #define LORA_MOSI  6
@@ -16,25 +17,41 @@
 //==================================================
 // DS18B20
 //==================================================
+
 #define ONE_WIRE_BUS 2
 
 OneWire oneWire(ONE_WIRE_BUS);
 DallasTemperature sensors(&oneWire);
+#define WATER_LEVEL_ADC_PIN         1     // GPIO1 (ADC1_CH1)
+const float WATER_LEVEL_BURDEN_OHMS = 150.0f;
+const float WATER_LEVEL_SENSOR_MIN_MA = 4.0f;
+const float WATER_LEVEL_SENSOR_MAX_MA = 20.0f;
+const float WATER_LEVEL_SENSOR_RANGE_M = 5.0f;   // Sensor's physical range (0-5m)
+
+// ADC reference / resolution for ESP32-C3 (12-bit, 0-3.3V nominal)
+const float ADC_MAX_COUNTS  = 4095.0f;
+const float ADC_REF_VOLTAGE = 3.30f;
+
+// Current outside this window means the sensor is disconnected,
+// shorted, or faulty (a healthy loop is always 4-20mA).
+const float WATER_LEVEL_FAULT_LOW_MA  = 3.5f;
+const float WATER_LEVEL_FAULT_HIGH_MA = 21.0f;
+
+#define WELL_TYPE 1
 
 //==================================================
 // Configuration
 //==================================================
+
 #define LORA_FREQ       433E6
 #define SEND_INTERVAL   2000
 
 unsigned long previousMillis = 0;
 
 //==================================================
-
 bool initLoRa()
 {
     SPI.begin(LORA_SCK, LORA_MISO, LORA_MOSI, LORA_CS);
-
     LoRa.setPins(LORA_CS, LORA_RST, LORA_DIO0);
 
     Serial.println("Initializing LoRa...");
@@ -50,7 +67,6 @@ bool initLoRa()
 }
 
 //==================================================
-
 bool initTemperatureSensor()
 {
     sensors.begin();
@@ -70,11 +86,18 @@ bool initTemperatureSensor()
 }
 
 //==================================================
+void initWaterLevelSensor()
+{
+    analogReadResolution(12);
+    pinMode(WATER_LEVEL_ADC_PIN, INPUT);
 
+    Serial.println("Water level sensor ready (KIT0139, 4-20mA)");
+}
+
+//==================================================
 bool readTemperature(float &temperature)
 {
     sensors.requestTemperatures();
-
     temperature = sensors.getTempCByIndex(0);
 
     if (temperature == DEVICE_DISCONNECTED_C)
@@ -93,10 +116,43 @@ bool readTemperature(float &temperature)
 }
 
 //==================================================
+// Read Water Level
+//==================================================
 
-void sendTemperature(float temperature)
+bool readWaterLevel(float &levelMeters)
 {
-    String packet = "TEMP:" + String(temperature, 2);
+    int rawAdc = analogRead(WATER_LEVEL_ADC_PIN);
+
+    float voltage = (rawAdc / ADC_MAX_COUNTS) * ADC_REF_VOLTAGE;
+    float currentMa = (voltage / WATER_LEVEL_BURDEN_OHMS) * 1000.0f;
+
+    if (currentMa < WATER_LEVEL_FAULT_LOW_MA ||
+        currentMa > WATER_LEVEL_FAULT_HIGH_MA)
+    {
+        Serial.print("ERROR : Water Level Sensor Fault, current = ");
+        Serial.print(currentMa, 2);
+        Serial.println("mA");
+        return false;
+    }
+
+    // Clamp into the valid 4-20mA band before mapping
+    float clampedMa = currentMa;
+    if (clampedMa < WATER_LEVEL_SENSOR_MIN_MA) clampedMa = WATER_LEVEL_SENSOR_MIN_MA;
+    if (clampedMa > WATER_LEVEL_SENSOR_MAX_MA) clampedMa = WATER_LEVEL_SENSOR_MAX_MA;
+
+    levelMeters = (clampedMa - WATER_LEVEL_SENSOR_MIN_MA) /
+                  (WATER_LEVEL_SENSOR_MAX_MA - WATER_LEVEL_SENSOR_MIN_MA) *
+                  WATER_LEVEL_SENSOR_RANGE_M;
+
+    return true;
+}
+
+//==================================================
+void sendReading(float temperature, float waterLevel)
+{
+    String packet = "TEMP:" + String(temperature, 2) +
+                    ",LEVEL:" + String(waterLevel, 2) +
+                    ",WELL:" + String(WELL_TYPE);
 
     LoRa.beginPacket();
     LoRa.print(packet);
@@ -107,22 +163,24 @@ void sendTemperature(float temperature)
 }
 
 //==================================================
-
 void setup()
 {
     Serial.begin(115200);
-
     delay(1000);
 
     Serial.println();
     Serial.println("==============================");
-    Serial.println("ESP32-C3 Temperature Sender");
+    Serial.println("ESP32-C3 Temperature + Water Level Sender");
+    Serial.print("Well Type : ");
+    Serial.println(WELL_TYPE);
     Serial.println("==============================");
 
     if (!initTemperatureSensor())
     {
         while (1);
     }
+
+    initWaterLevelSensor();
 
     if (!initLoRa())
     {
@@ -131,7 +189,6 @@ void setup()
 }
 
 //==================================================
-
 void loop()
 {
     if (millis() - previousMillis >= SEND_INTERVAL)
@@ -139,10 +196,25 @@ void loop()
         previousMillis = millis();
 
         float temperature;
+        float waterLevel;
 
-        if (readTemperature(temperature))
+        bool tempOk  = readTemperature(temperature);
+        bool levelOk = readWaterLevel(waterLevel);
+
+        if (tempOk && levelOk)
         {
-            sendTemperature(temperature);
+            sendReading(temperature, waterLevel);
+        }
+        else if (levelOk && !tempOk)
+        {
+            // Still send water level even if temperature sensor fails,
+            // since level alerts are the priority requirement.
+            Serial.println("Sending with fallback temperature value");
+            sendReading(-999.0f, waterLevel);
+        }
+        else
+        {
+            Serial.println("Skipping send: water level reading invalid");
         }
     }
 }
